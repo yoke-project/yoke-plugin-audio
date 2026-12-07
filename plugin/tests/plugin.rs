@@ -4,7 +4,9 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use audio::backend::{AudioBackend, AudioError};
+use std::collections::BTreeMap;
+
+use audio::backend::{AudioBackend, AudioError, Meter};
 use audio::graph::{volume_pct, Graph, Kind, Objects};
 use audio::plugin::*;
 use serde_json::{json, Value};
@@ -80,13 +82,22 @@ struct Fake {
     objects: Mutex<Objects>,
     asked: Mutex<Vec<String>>,
     changed: broadcast::Sender<()>,
+    /// The nodes measured, and the peaks the next sample reads.
+    meters: Mutex<Vec<Meter>>,
+    peaks: Mutex<BTreeMap<u32, f32>>,
 }
 
 impl Fake {
     fn new() -> Arc<Fake> {
         let mut objects = Objects::default();
         objects.apply(&laptop());
-        Arc::new(Fake { objects: Mutex::new(objects), asked: Mutex::new(vec![]), changed: broadcast::channel(4).0 })
+        Arc::new(Fake {
+            objects: Mutex::new(objects),
+            asked: Mutex::new(vec![]),
+            changed: broadcast::channel(4).0,
+            meters: Mutex::new(vec![]),
+            peaks: Mutex::new(BTreeMap::new()),
+        })
     }
     fn print(&self, batch: Value) {
         self.objects.lock().unwrap().apply(&batch);
@@ -127,6 +138,13 @@ impl AudioBackend for Fake {
     async fn set_port(&self, id: u32, port: u32) -> Result<(), AudioError> {
         self.asked.lock().unwrap().push(format!("port {id} {port}"));
         Ok(())
+    }
+    fn meter(&self, meters: &[Meter]) {
+        *self.meters.lock().unwrap() = meters.to_vec();
+    }
+    fn peaks(&self) -> BTreeMap<u32, f32> {
+        let measured: Vec<u32> = self.meters.lock().unwrap().iter().map(|m| m.id).collect();
+        std::mem::take(&mut *self.peaks.lock().unwrap()).into_iter().filter(|(id, _)| measured.contains(id)).collect()
     }
 }
 
@@ -400,4 +418,49 @@ async fn without_pipewire_every_question_and_command_is_failed_with_the_reason()
         core.take(),
         vec!["fail unavailable: pw-dump is not installed", "ack Failed: unavailable: pw-dump is not installed"]
     );
+}
+
+#[tokio::test]
+async fn levels_are_measured_only_while_they_flow_and_a_recording_has_its_input_s() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let a = Audio::new(Ok(fake.clone()));
+    a.refresh(&core).await.unwrap();
+    core.take();
+
+    // Not flowing: nothing measured, nothing sampled.
+    a.sample(&core).await.unwrap();
+    assert!(core.take().is_empty());
+    assert!(fake.meters.lock().unwrap().is_empty());
+
+    // Flowing: every output on its monitor, every input, every application playing.
+    a.activated(&core, LEVELS).await.unwrap();
+    let measured: Vec<(u32, bool)> = fake.meters.lock().unwrap().iter().map(|m| (m.id, m.monitor)).collect();
+    assert_eq!(measured, vec![(20, true), (22, true), (21, false), (30, false)]);
+
+    // An application starts recording from the microphone; a node the Plugin measures with is none of
+    // audio's, and the recording is measured by its input.
+    fake.print(json!([
+        node(32, "Stream/Input/Audio", "Recorder", json!({ "application.name": "Recorder" }), &[1.0], false),
+        node(33, "Stream/Input/Audio", "audio-level.21", json!({}), &[1.0], false),
+        { "id": 51, "type": "PipeWire:Interface:Link", "info": { "output-node-id": 21, "input-node-id": 32 } },
+    ]));
+    a.refresh(&core).await.unwrap();
+    assert!(!fake.graph().nodes.contains_key(&33), "a meter is no application recording");
+    assert_eq!(fake.meters.lock().unwrap().len(), 4, "a recording is not measured on its own");
+    core.take();
+
+    *fake.peaks.lock().unwrap() = BTreeMap::from([(22, 0.5), (21, 0.25), (30, 1.7)]);
+    a.sample(&core).await.unwrap();
+    let said = core.take();
+    let sample = json_of(&said[0], 2);
+    assert!(said[0].starts_with(&format!("emit {LEVELS} ")));
+    assert_eq!(sample["levels"], json!({ "21": 0.25, "22": 0.5, "30": 1.0, "32": 0.25 }), "clamped to full scale");
+    handle(&core, &question(LEVELS), &a).await.unwrap();
+    assert_eq!(json_of(&core.take()[0], 1)["levels"], sample["levels"], "asked, the last said");
+
+    // Stopped: nothing measured any more.
+    a.stopped(LEVELS);
+    assert!(fake.meters.lock().unwrap().is_empty());
+    a.sample(&core).await.unwrap();
+    assert!(core.take().is_empty());
 }

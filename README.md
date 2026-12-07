@@ -6,9 +6,9 @@ and mute, the default output and input, and an application moved to another outp
 
 | | |
 | --- | --- |
-| questions | `audio.status` (the default output and input, each with its volume and mute, with its sequence), `audio.devices` (every card with its profiles, every output and input with its ports, the default marked), `audio.streams` (every application playing or recording, with the output or input it is on) |
+| questions | `audio.status` (the default output and input, each with its volume and mute, with its sequence), `audio.devices` (every card with its profiles, every output and input with its ports, the default marked), `audio.streams` (every application playing or recording, with the output or input it is on), `audio.levels` (the levels last sampled) |
 | commands | `audio.volume.set` `{id, volume_pct}`, `audio.mute.set` `{id, mute}`, `audio.default.set` `{id}`, `audio.stream.move` `{id, to}`, `audio.profile.set` `{card, profile}`, `audio.port.set` `{id, port}` |
-| streams | `audio.status`: every change, none lost; `audio.devices` and `audio.streams`: the whole picture at every change |
+| streams | `audio.status`: every change, none lost; `audio.devices` and `audio.streams`: the whole picture at every change; `audio.levels`: the levels, about twenty times a second, while it flows |
 | occurrences | `audio.device.added`, `audio.device.removed` (10): an output or an input came or went — a headset connected, a USB card unplugged |
 
 Every payload is JSON and states `schema`; a question takes `{}`. An `id` is PipeWire's id of the node, as
@@ -42,7 +42,13 @@ It declares the need `audio`, and reaches the PipeWire the Core hands it. **A Co
 person's session**, so no PipeWire of one: a device whose Core is a service runs a PipeWire its account can
 reach, which is the deployment's to arrange.
 
-Not yet: the levels of what plays and what is recorded, for a meter.
+**The levels are for a meter**: `audio.levels` carries, by id, the peak of every output, input and
+application playing since the sample before, linear, 1 being full scale; an application recording has the
+level of the input it records from. They are measured only while the stream flows, each node by a passive
+recording of its own made with `pw-record` — an output on its monitor — named `audio-level.<id>`, which no
+answer counts as an application recording. Measuring an input records from it, as any meter does; it is
+marked as a monitor, so a Bluetooth headset measured stays in its high-fidelity mode. Without `pw-record`
+the levels stay empty and everything else is.
 
 Take it into an application with `yoke-compose add plugin https://github.com/yoke-project/yoke-plugin-audio@<tag>`.
 Build it with `yoke-compose build`, and try it from `try/`.

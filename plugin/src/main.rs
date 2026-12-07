@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use audio::backend::{AudioBackend, PipeWire};
-use audio::plugin::{declaration, handle, Audio};
+use audio::plugin::{declaration, handle, Audio, LEVELS, LEVELS_EVERY};
 use tokio::sync::broadcast::error::RecvError;
 use yoke_sdk::plugin::{start, Event};
 
@@ -41,12 +41,18 @@ async fn main() {
     if let Err(err) = audio.refresh(unit.as_ref()).await {
         eprintln!("audio: {err}");
     }
+    // The levels are sampled on a clock, and only while they flow.
+    let mut levels = tokio::time::interval(LEVELS_EVERY);
+    levels.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("audio listens for SIGTERM");
     loop {
         tokio::select! {
             event = unit.next() => match event {
-                None | Some(Event::Ended(_)) => return,
+                None | Some(Event::Ended(_)) => {
+                    audio.stopped(LEVELS);
+                    return;
+                }
                 Some(Event::Activated(a)) => {
                     if let Err(err) = audio.activated(unit.as_ref(), &a.stream).await {
                         eprintln!("audio: {err}");
@@ -71,12 +77,18 @@ async fn main() {
                 }
                 Err(RecvError::Closed) => said = None,
             },
+            _ = levels.tick() => {
+                if let Err(err) = audio.sample(unit.as_ref()).await {
+                    eprintln!("audio: {err}");
+                }
+            },
             why = &mut ended, if said.is_some() => {
                 said = None;
                 let why = why.unwrap_or_else(|_| "PipeWire went away".into());
                 let _ = unit.health(50, &why).await;
             },
             _ = term.recv() => {
+                audio.stopped(LEVELS);
                 let _ = unit.close().await;
                 while let Some(event) = unit.next().await {
                     if matches!(event, Event::Ended(_)) {

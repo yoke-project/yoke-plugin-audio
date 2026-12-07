@@ -9,6 +9,8 @@ streams:
     tolerates_loss: true
   - id: audio.streams
     tolerates_loss: true
+  - id: audio.levels
+    tolerates_loss: true
 commands:
   - id: audio.volume.set
   - id: audio.mute.set
@@ -20,6 +22,7 @@ queries:
   - id: audio.status
   - id: audio.devices
   - id: audio.streams
+  - id: audio.levels
 occurrences:
   - id: audio.device.added
   - id: audio.device.removed
@@ -33,6 +36,9 @@ capabilities:
   - name: query.audio.streams.answer
     governs:
       query: audio.streams
+  - name: query.audio.levels.answer
+    governs:
+      query: audio.levels
   - name: command.audio.volume.set.accept
     governs:
       command: audio.volume.set
@@ -60,6 +66,9 @@ capabilities:
   - name: stream.audio.streams.publish
     governs:
       stream: audio.streams
+  - name: stream.audio.levels.publish
+    governs:
+      stream: audio.levels
   - name: event.audio.device.added.report
     governs:
       occurrence: audio.device.added

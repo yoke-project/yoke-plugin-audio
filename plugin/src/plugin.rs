@@ -8,6 +8,8 @@
 //! - **`audio.devices`** is every card with its profiles and every output and input with its ports, and
 //!   **`audio.streams`** every application playing or recording with the output or input it is on, each
 //!   whole at every change.
+//! - **`audio.levels`** is the peak of every output, input and application since the last sample, about
+//!   twenty times a second, for a meter: measured only while the stream flows, and asked, the last said.
 //! - **The volume is the one a person reads on a slider**, as PipeWire's own tools show it, in percent: 100
 //!   is a device's full scale, and up to 150 may be set.
 //! - **A command is acknowledged when PipeWire has taken it**; what it changed arrives on the streams.
@@ -24,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use yoke_sdk::plugin::{Capability, Command, Declaration, Event, Object, Outcome, Question, Severity, Stream, Unit};
 
-use crate::backend::{AudioBackend, AudioError};
+use crate::backend::{AudioBackend, AudioError, Meter};
 use crate::graph::{Card, Choice, Graph, Kind, Node};
 
 pub const PLUGIN: &str = "com.yoke.audio";
@@ -34,7 +36,8 @@ pub const SCHEMA: u32 = 1;
 pub const STATUS: &str = "audio.status";
 pub const DEVICES: &str = "audio.devices";
 pub const STREAMS_OF: &str = "audio.streams";
-pub const QUERIES: [&str; 3] = [STATUS, DEVICES, STREAMS_OF];
+pub const LEVELS: &str = "audio.levels";
+pub const QUERIES: [&str; 4] = [STATUS, DEVICES, STREAMS_OF, LEVELS];
 
 pub const VOLUME_SET: &str = "audio.volume.set";
 pub const MUTE_SET: &str = "audio.mute.set";
@@ -44,7 +47,7 @@ pub const PROFILE_SET: &str = "audio.profile.set";
 pub const PORT_SET: &str = "audio.port.set";
 pub const COMMANDS: [&str; 6] = [VOLUME_SET, MUTE_SET, DEFAULT_SET, STREAM_MOVE, PROFILE_SET, PORT_SET];
 
-pub const STREAMS: [&str; 3] = [STATUS, DEVICES, STREAMS_OF];
+pub const STREAMS: [&str; 4] = [STATUS, DEVICES, STREAMS_OF, LEVELS];
 
 pub const DEVICE_ADDED: &str = "audio.device.added";
 pub const DEVICE_REMOVED: &str = "audio.device.removed";
@@ -52,6 +55,8 @@ pub const OCCURRENCES: [&str; 2] = [DEVICE_ADDED, DEVICE_REMOVED];
 
 /// The loudest a volume may be set, as a person reads it.
 pub const MAX_VOLUME_PCT: u32 = 150;
+/// How often the levels are sampled while they flow.
+pub const LEVELS_EVERY: Duration = Duration::from_millis(50);
 /// The longest a command waits for PipeWire's tools.
 pub const COMMAND_WAIT: Duration = Duration::from_secs(10);
 
@@ -71,6 +76,8 @@ pub fn declaration() -> Declaration {
             // The whole picture again each time, so a lost one is made good by the next.
             Stream { id: DEVICES.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
             Stream { id: STREAMS_OF.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
+            // A meter's sample is stale by the next.
+            Stream { id: LEVELS.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
         ],
         occurrences: OCCURRENCES.iter().map(|o| o.to_string()).collect(),
         capabilities: QUERIES
@@ -215,6 +222,21 @@ fn body(g: &Graph) -> Value {
     json!({ "output": brief(g.default_output()), "input": brief(g.default_input()) })
 }
 
+/// The nodes whose level is measured: every output, on its monitor, every input, and every application
+/// playing. An application recording has the level of its input.
+fn meters(g: &Graph) -> Vec<Meter> {
+    let meter = |n: &Node, monitor: bool| Meter {
+        id: n.id,
+        target: n.serial.map(|s| s.to_string()).unwrap_or_else(|| n.name.clone()),
+        monitor,
+    };
+    g.kind(Kind::Output)
+        .map(|n| meter(n, true))
+        .chain(g.kind(Kind::Input).map(|n| meter(n, false)))
+        .chain(g.kind(Kind::Playing).map(|n| meter(n, false)))
+        .collect()
+}
+
 fn devices_body(g: &Graph) -> Value {
     let out = g.default_output().map(|n| n.id);
     let inp = g.default_input().map(|n| n.id);
@@ -285,12 +307,15 @@ pub struct Audio {
     /// What each whole-picture stream last emitted, so that an unchanged picture is not emitted again.
     devices: Mutex<String>,
     streams: Mutex<String>,
+    /// The levels last sampled.
+    levels: Mutex<Value>,
     /// The outputs and inputs as last read, by id, so that one coming or going is reported; `None` before
     /// the first reading, which reports nothing.
     known: Mutex<Option<BTreeMap<u32, Node>>>,
     status_flows: AtomicBool,
     devices_flow: AtomicBool,
     streams_flow: AtomicBool,
+    levels_flow: AtomicBool,
 }
 
 impl Audio {
@@ -300,10 +325,12 @@ impl Audio {
             status: Mutex::new(Status { sequence: 0, body: Value::Null, at: now_ms() }),
             devices: Mutex::new(String::new()),
             streams: Mutex::new(String::new()),
+            levels: Mutex::new(json!({})),
             known: Mutex::new(None),
             status_flows: AtomicBool::new(false),
             devices_flow: AtomicBool::new(false),
             streams_flow: AtomicBool::new(false),
+            levels_flow: AtomicBool::new(false),
         })
     }
 
@@ -319,6 +346,7 @@ impl Audio {
             STATUS => Some(&self.status_flows),
             DEVICES => Some(&self.devices_flow),
             STREAMS_OF => Some(&self.streams_flow),
+            LEVELS => Some(&self.levels_flow),
             _ => None,
         }
     }
@@ -352,6 +380,9 @@ impl Audio {
         }
         if self.streams_flow.load(Ordering::Relaxed) {
             first = first.and(self.emit_whole(u, STREAMS_OF, streams_body(&g), false).await);
+        }
+        if self.levels_flow.load(Ordering::Relaxed) {
+            b.meter(&meters(&g));
         }
         first.and(self.occurrences(u, &g).await)
     }
@@ -391,12 +422,16 @@ impl Audio {
         u.emit(stream, v.to_string().into_bytes()).await
     }
 
-    /// A stream was activated: it is given the present picture at once.
+    /// A stream was activated: it is given the present picture at once; the levels start being measured.
     pub async fn activated(&self, u: &impl Acts, stream: &str) -> Result<(), yoke_sdk::base::Error> {
         let Some(flag) = self.flag(stream) else { return Ok(()) };
         flag.store(true, Ordering::Relaxed);
         let Ok(b) = &self.backend else { return Ok(()) };
         match stream {
+            LEVELS => {
+                b.meter(&meters(&b.graph()));
+                Ok(())
+            }
             STATUS => {
                 let record = self.status.lock().unwrap().record();
                 u.emit(STATUS, record.to_string().into_bytes()).await
@@ -410,6 +445,36 @@ impl Audio {
         if let Some(flag) = self.flag(stream) {
             flag.store(false, Ordering::Relaxed);
         }
+        if stream == LEVELS {
+            if let Ok(b) = &self.backend {
+                b.meter(&[]);
+            }
+            *self.levels.lock().unwrap() = json!({});
+        }
+    }
+
+    /// While the levels flow, samples them: the peak of every node measured since the last sample, an
+    /// application recording given the level of the input it records from.
+    pub async fn sample(&self, u: &impl Acts) -> Result<(), yoke_sdk::base::Error> {
+        if !self.levels_flow.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Ok(b) = &self.backend else { return Ok(()) };
+        let peaks = b.peaks();
+        let g = b.graph();
+        let mut levels = serde_json::Map::new();
+        let round = |p: f32| (f64::from(p.clamp(0.0, 1.0)) * 1000.0).round() / 1000.0;
+        for (id, peak) in &peaks {
+            levels.insert(id.to_string(), json!(round(*peak)));
+        }
+        for n in g.kind(Kind::Recording) {
+            if let Some(peak) = g.target(n.id).and_then(|i| peaks.get(&i.id)) {
+                levels.insert(n.id.to_string(), json!(round(*peak)));
+            }
+        }
+        let levels = Value::Object(levels);
+        *self.levels.lock().unwrap() = levels.clone();
+        u.emit(LEVELS, json!({ "schema": SCHEMA, "at": now_ms(), "levels": levels }).to_string().into_bytes()).await
     }
 
     pub async fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {
@@ -417,6 +482,7 @@ impl Audio {
         let g = self.pipewire()?.graph();
         let v = match query {
             STATUS => self.status.lock().unwrap().record(),
+            LEVELS => json!({ "schema": SCHEMA, "at": now_ms(), "levels": self.levels.lock().unwrap().clone() }),
             DEVICES | STREAMS_OF => {
                 let body = if query == DEVICES { devices_body(&g) } else { streams_body(&g) };
                 let mut v = json!({ "schema": SCHEMA });

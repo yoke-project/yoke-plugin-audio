@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+/// The name every node the Plugin makes to measure a level starts with: none is a node a person has a
+/// reason to see.
+pub const METER_PREFIX: &str = "audio-level.";
+
 /// What a node is to a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -46,6 +50,8 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub id: u32,
+    /// PipeWire's serial of it, which a stream is pointed at by.
+    pub serial: Option<u64>,
     pub kind: Kind,
     /// PipeWire's name for it, which the defaults name: `alsa_output.pci-0000_04_00.6.analog-stereo`.
     pub name: String,
@@ -206,6 +212,9 @@ impl Objects {
                     let Some(kind) = props["media.class"].as_str().and_then(Kind::of) else { continue };
                     let text = |k: &str| props[k].as_str().map(str::to_string);
                     let name = text("node.name").unwrap_or_default();
+                    if name.starts_with(METER_PREFIX) {
+                        continue;
+                    }
                     let description = match kind {
                         Kind::Output | Kind::Input => text("node.description").or(text("node.nick")),
                         Kind::Playing | Kind::Recording => text("application.name").or(text("node.description")),
@@ -235,6 +244,7 @@ impl Objects {
                         *id as u32,
                         Node {
                             id: *id as u32,
+                            serial: props["object.serial"].as_u64(),
                             kind,
                             name,
                             description,
