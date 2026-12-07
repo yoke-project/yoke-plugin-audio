@@ -1,6 +1,6 @@
 //! PipeWire, reached through its own tools: `pw-dump --monitor` prints the graph and then every change of
-//! it, so the Plugin follows the graph without reading it again on a clock; `wpctl` sets a volume, a mute
-//! and the default; `pw-metadata` moves a stream. Behind a trait, so that a test stands in for it.
+//! it, so the Plugin follows the graph without reading it again on a clock; `wpctl` sets a volume, a mute,
+//! the default, a card's profile and a port; `pw-metadata` moves a stream. Behind a trait, so that a test stands in for it.
 //!
 //! The tools reach the PipeWire the environment names — `PIPEWIRE_REMOTE`, which the Core sets for a unit
 //! that needs `audio` — and are looked for where a distribution puts them, never on a `PATH`.
@@ -46,6 +46,10 @@ pub trait AudioBackend: Send + Sync + 'static {
     async fn set_default(&self, id: u32) -> Result<(), AudioError>;
     /// Plays a stream on another output, or records it from another input, named by PipeWire's name.
     async fn move_stream(&self, stream: u32, to: &str) -> Result<(), AudioError>;
+    /// Runs a card under one of its profiles, by index.
+    async fn set_profile(&self, card: u32, profile: u32) -> Result<(), AudioError>;
+    /// Puts an output or an input on one of its ports, by index.
+    async fn set_port(&self, id: u32, port: u32) -> Result<(), AudioError>;
 }
 
 /// Where a tool is: the first of a distribution's places that holds it.
@@ -159,5 +163,13 @@ impl AudioBackend for PipeWire {
 
     async fn move_stream(&self, stream: u32, to: &str) -> Result<(), AudioError> {
         self.run(&self.metadata, &[stream.to_string(), "target.object".into(), to.to_string()]).await
+    }
+
+    async fn set_profile(&self, card: u32, profile: u32) -> Result<(), AudioError> {
+        self.run(&self.wpctl, &["set-profile".into(), card.to_string(), profile.to_string()]).await
+    }
+
+    async fn set_port(&self, id: u32, port: u32) -> Result<(), AudioError> {
+        self.run(&self.wpctl, &["set-route".into(), id.to_string(), port.to_string()]).await
     }
 }

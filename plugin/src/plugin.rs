@@ -5,8 +5,9 @@
 //!   output and input, each with its volume and mute. A client that subscribes and then asks holds the
 //!   present, and drops what the stream brings at or below the sequence it was answered with. A change is
 //!   counted once, whether or not the stream flows.
-//! - **`audio.devices`** is every output and input, and **`audio.streams`** every application playing or
-//!   recording with the output or input it is on, each whole at every change.
+//! - **`audio.devices`** is every card with its profiles and every output and input with its ports, and
+//!   **`audio.streams`** every application playing or recording with the output or input it is on, each
+//!   whole at every change.
 //! - **The volume is the one a person reads on a slider**, as PipeWire's own tools show it, in percent: 100
 //!   is a device's full scale, and up to 150 may be set.
 //! - **A command is acknowledged when PipeWire has taken it**; what it changed arrives on the streams.
@@ -24,7 +25,7 @@ use serde_json::{json, Value};
 use yoke_sdk::plugin::{Capability, Command, Declaration, Event, Object, Outcome, Question, Severity, Stream, Unit};
 
 use crate::backend::{AudioBackend, AudioError};
-use crate::graph::{Graph, Kind, Node};
+use crate::graph::{Card, Choice, Graph, Kind, Node};
 
 pub const PLUGIN: &str = "com.yoke.audio";
 /// The format every answer, sample and detail states as `schema`.
@@ -39,7 +40,9 @@ pub const VOLUME_SET: &str = "audio.volume.set";
 pub const MUTE_SET: &str = "audio.mute.set";
 pub const DEFAULT_SET: &str = "audio.default.set";
 pub const STREAM_MOVE: &str = "audio.stream.move";
-pub const COMMANDS: [&str; 4] = [VOLUME_SET, MUTE_SET, DEFAULT_SET, STREAM_MOVE];
+pub const PROFILE_SET: &str = "audio.profile.set";
+pub const PORT_SET: &str = "audio.port.set";
+pub const COMMANDS: [&str; 6] = [VOLUME_SET, MUTE_SET, DEFAULT_SET, STREAM_MOVE, PROFILE_SET, PORT_SET];
 
 pub const STREAMS: [&str; 3] = [STATUS, DEVICES, STREAMS_OF];
 
@@ -152,14 +155,43 @@ pub struct MoveInput {
     pub to: u32,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileInput {
+    pub card: u32,
+    /// The profile's index, as the card lists it.
+    pub profile: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortInput {
+    /// The output or input, by id.
+    pub id: u32,
+    /// The port's index, as the output or input lists it.
+    pub port: u32,
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 fn device_json(n: &Node, default: bool) -> Value {
     json!({
-        "id": n.id, "name": n.name, "description": n.description, "bus": n.bus,
+        "id": n.id, "name": n.name, "description": n.description, "bus": n.bus, "form": n.form,
         "volume_pct": n.volume_pct, "mute": n.mute, "default": default,
+        "card": n.card, "ports": n.ports.iter().map(choice_json).collect::<Vec<_>>(), "port": n.port,
+    })
+}
+
+fn choice_json(c: &Choice) -> Value {
+    json!({ "index": c.index, "name": c.name, "description": c.description, "available": c.available, "priority": c.priority })
+}
+
+fn card_json(c: &Card) -> Value {
+    json!({
+        "id": c.id, "name": c.name, "description": c.description, "bus": c.bus,
+        "profiles": c.profiles.iter().map(choice_json).collect::<Vec<_>>(), "profile": c.profile,
     })
 }
 
@@ -176,7 +208,9 @@ fn stream_json(g: &Graph, n: &Node) -> Value {
 /// The status record's body: the defaults, with their volume and mute.
 fn body(g: &Graph) -> Value {
     let brief = |n: Option<&Node>| {
-        n.map(|n| json!({ "id": n.id, "name": n.name, "description": n.description, "volume_pct": n.volume_pct, "mute": n.mute }))
+        n.map(|n| {
+            json!({ "id": n.id, "name": n.name, "description": n.description, "form": n.form, "volume_pct": n.volume_pct, "mute": n.mute })
+        })
     };
     json!({ "output": brief(g.default_output()), "input": brief(g.default_input()) })
 }
@@ -187,6 +221,7 @@ fn devices_body(g: &Graph) -> Value {
     json!({
         "outputs": g.kind(Kind::Output).map(|n| device_json(n, Some(n.id) == out)).collect::<Vec<_>>(),
         "inputs": g.kind(Kind::Input).map(|n| device_json(n, Some(n.id) == inp)).collect::<Vec<_>>(),
+        "cards": g.cards.values().map(card_json).collect::<Vec<_>>(),
     })
 }
 
@@ -436,6 +471,27 @@ impl Audio {
                 let to = node(i.to, &[fits])?;
                 b.move_stream(s.id, &to.name).await?;
                 Ok(format!("{} is on {}", s.description, to.description))
+            }
+            PROFILE_SET => {
+                let i: ProfileInput = input(command, payload)?;
+                let card = g
+                    .cards
+                    .get(&i.card)
+                    .ok_or_else(|| Error::Audio(AudioError::NotFound(format!("there is no card of id {}", i.card))))?;
+                let profile = card.profiles.iter().find(|p| p.index == i.profile).ok_or_else(|| {
+                    Error::Audio(AudioError::NotFound(format!("{} has no profile of index {}", card.description, i.profile)))
+                })?;
+                b.set_profile(card.id, profile.index).await?;
+                Ok(format!("{} runs {}", card.description, profile.description))
+            }
+            PORT_SET => {
+                let i: PortInput = input(command, payload)?;
+                let n = node(i.id, &[Kind::Output, Kind::Input])?;
+                let port = n.ports.iter().find(|p| p.index == i.port).ok_or_else(|| {
+                    Error::Audio(AudioError::NotFound(format!("{} has no port of index {}", n.description, i.port)))
+                })?;
+                b.set_port(n.id, port.index).await?;
+                Ok(format!("{} is on {}", n.description, port.description))
             }
             other => Err(Error::Invalid(format!("{other} is not a command of {PLUGIN}"))),
         }

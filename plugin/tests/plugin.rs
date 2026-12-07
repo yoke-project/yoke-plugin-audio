@@ -30,13 +30,43 @@ fn defaults(sink: &str, source: &str) -> Value {
     })
 }
 
+/// A route of a card, as pw-dump prints it: its info a count followed by keys and values, flat; offered on
+/// the card's device `device` under the duplex profile, 1, and the one of its direction, 2 or 3.
+fn route(index: u64, device: u64, direction: &str, port_type: &str, available: &str) -> Value {
+    let alone = if direction == "Output" { 2 } else { 3 };
+    json!({
+        "index": index, "device": device, "devices": [device], "profiles": [alone, 1], "direction": direction,
+        "name": format!("analog-{port_type}"), "description": port_type.to_uppercase(), "available": available,
+        "priority": 100 - index, "info": [1, "port.type", port_type],
+    })
+}
+
+fn profile(index: u64, name: &str, description: &str, available: &str) -> Value {
+    json!({ "index": index, "name": name, "description": description, "available": available, "priority": index * 10 })
+}
+
 /// A laptop: speakers and a microphone on PCI, a headset on Bluetooth, and a browser playing on the headset.
 fn laptop() -> Value {
     json!([
-        { "id": 10, "type": "PipeWire:Interface:Device", "info": { "props": { "device.api": "alsa", "device.bus": "pci" } } },
-        { "id": 11, "type": "PipeWire:Interface:Device", "info": { "props": { "device.api": "bluez5" } } },
-        node(20, "Audio/Sink", "speakers", json!({ "node.description": "Speakers", "device.id": 10 }), &[0.125, 0.125], false),
-        node(21, "Audio/Source", "mic", json!({ "node.description": "Microphone", "device.id": 10 }), &[1.0, 1.0], false),
+        { "id": 10, "type": "PipeWire:Interface:Device", "info": {
+            "props": { "media.class": "Audio/Device", "device.name": "alsa_card.pci", "device.description": "Built-in Audio",
+                       "device.api": "alsa", "device.bus": "pci" },
+            "params": {
+                "EnumProfile": [
+                    profile(0, "off", "Off", "yes"),
+                    profile(1, "output:analog-stereo+input:analog-stereo", "Analog Stereo Duplex", "yes"),
+                    profile(2, "output:analog-stereo", "Analog Stereo Output", "yes"),
+                ],
+                "Profile": [profile(1, "output:analog-stereo+input:analog-stereo", "Analog Stereo Duplex", "yes")],
+                "EnumRoute": [
+                    route(0, 0, "Input", "mic", "unknown"),
+                    route(2, 3, "Output", "speaker", "unknown"),
+                    route(3, 3, "Output", "headphones", "no"),
+                ],
+                "Route": [route(0, 0, "Input", "mic", "unknown"), route(2, 3, "Output", "speaker", "unknown")] } } },
+        { "id": 11, "type": "PipeWire:Interface:Device", "info": { "props": { "device.api": "bluez5", "device.form-factor": "headset" } } },
+        node(20, "Audio/Sink", "speakers", json!({ "node.description": "Speakers", "device.id": 10, "card.profile.device": 3 }), &[0.125, 0.125], false),
+        node(21, "Audio/Source", "mic", json!({ "node.description": "Microphone", "device.id": 10, "card.profile.device": 0 }), &[1.0, 1.0], false),
         node(22, "Audio/Sink", "headset", json!({ "node.description": "Headset", "device.id": 11 }), &[0.216, 0.216], false),
         node(30, "Stream/Output/Audio", "Browser", json!({ "application.name": "Browser", "application.process.binary": "browser", "media.name": "Playback" }), &[1.0, 1.0], false),
         node(31, "Video/Source", "camera", json!({}), &[], false),
@@ -88,6 +118,14 @@ impl AudioBackend for Fake {
     }
     async fn move_stream(&self, stream: u32, to: &str) -> Result<(), AudioError> {
         self.asked.lock().unwrap().push(format!("move {stream} {to}"));
+        Ok(())
+    }
+    async fn set_profile(&self, card: u32, profile: u32) -> Result<(), AudioError> {
+        self.asked.lock().unwrap().push(format!("profile {card} {profile}"));
+        Ok(())
+    }
+    async fn set_port(&self, id: u32, port: u32) -> Result<(), AudioError> {
+        self.asked.lock().unwrap().push(format!("port {id} {port}"));
         Ok(())
     }
 }
@@ -166,6 +204,11 @@ fn the_graph_is_what_pw_dump_printed_with_the_volume_a_person_reads() {
     assert_eq!(g.target(30).map(|n| n.id), Some(22));
     assert_eq!(g.nodes[&30].kind, Kind::Playing);
     assert_eq!(g.nodes[&30].description, "Browser");
+    // The form: the port the card has active for the node, else the form the device states.
+    assert_eq!(g.nodes[&20].form.as_deref(), Some("speaker"));
+    assert_eq!(g.nodes[&21].form.as_deref(), Some("mic"));
+    assert_eq!(g.nodes[&22].form.as_deref(), Some("headset"));
+    assert_eq!(g.nodes[&30].form, None, "an application has no form");
 
     // A change of one parameter keeps the rest; an object printed with no info is gone.
     objects.apply(&json!([{ "id": 22, "info": { "params": { "Props": [ { "channelVolumes": [0.512, 0.512], "mute": true } ] } } }]));
@@ -173,6 +216,44 @@ fn the_graph_is_what_pw_dump_printed_with_the_volume_a_person_reads() {
     let g = objects.graph();
     assert_eq!((g.nodes[&22].volume_pct, g.nodes[&22].mute, g.nodes[&22].description.as_str()), (80, true, "Headset"));
     assert!(!g.nodes.contains_key(&30));
+}
+
+#[test]
+fn a_card_has_its_profiles_and_an_output_the_ports_of_its_profile() {
+    let mut objects = Objects::default();
+    objects.apply(&laptop());
+    let g = objects.graph();
+    // The Bluetooth device states no media class of a card here: only the PCI card is one.
+    assert_eq!(g.cards.keys().copied().collect::<Vec<_>>(), vec![10]);
+    let card = &g.cards[&10];
+    assert_eq!((card.description.as_str(), card.bus.as_deref(), card.profile), ("Built-in Audio", Some("pci"), Some(1)));
+    assert_eq!(card.profiles.iter().map(|p| p.description.as_str()).collect::<Vec<_>>(), vec!["Off", "Analog Stereo Duplex", "Analog Stereo Output"]);
+    let speakers = &g.nodes[&20];
+    assert_eq!(speakers.card, Some(10));
+    assert_eq!(speakers.ports.iter().map(|p| (p.index, p.available)).collect::<Vec<_>>(), vec![(2, true), (3, false)]);
+    assert_eq!(speakers.port, Some(2));
+    // The microphone has the input's port alone; the headset, on no card, none.
+    assert_eq!(g.nodes[&21].ports.iter().map(|p| p.index).collect::<Vec<_>>(), vec![0]);
+    assert_eq!((g.nodes[&22].card, g.nodes[&22].ports.len(), g.nodes[&22].port), (None, 0, None));
+
+    // Under the output-only profile the microphone's port is not offered.
+    objects.apply(&json!([{ "id": 10, "info": { "params": { "Profile": [profile(2, "output:analog-stereo", "Analog Stereo Output", "yes")] } } }]));
+    let g = objects.graph();
+    assert!(g.nodes[&21].ports.is_empty());
+    assert_eq!(g.nodes[&20].ports.len(), 2);
+}
+
+#[test]
+fn headphones_plugged_into_the_jack_are_headphones_on_the_same_output() {
+    let mut objects = Objects::default();
+    objects.apply(&laptop());
+    // The card switches its output route to the headphones: the node stays, its form changes.
+    objects.apply(&json!([{ "id": 10, "info": { "params": {
+        "Route": [route(0, 0, "Input", "mic", "unknown"), route(3, 3, "Output", "headphones", "yes")] } } }]));
+    let g = objects.graph();
+    assert_eq!(g.nodes[&20].form.as_deref(), Some("headphones"));
+    assert_eq!(g.nodes[&20].port, Some(3), "the port active is the route the card has on the node's device");
+    assert_eq!(g.nodes[&21].form.as_deref(), Some("mic"));
 }
 
 #[test]
@@ -206,6 +287,7 @@ async fn the_status_is_counted_once_per_change_and_a_late_client_joins_it() {
     let s = json_of(&core.take()[0], 1);
     assert_eq!(s["sequence"], 1);
     assert_eq!((s["output"]["id"].clone(), s["output"]["volume_pct"].clone()), (json!(22), json!(60)));
+    assert_eq!((s["output"]["form"].clone(), s["input"]["form"].clone()), (json!("headset"), json!("mic")));
     assert_eq!(s["input"]["description"], "Microphone");
 
     // Nothing changed: nothing counted.
@@ -237,6 +319,11 @@ async fn an_output_coming_or_going_is_reported_and_the_pictures_flow_whole() {
     let devices = json_of(&said[0], 2);
     assert_eq!(devices["outputs"].as_array().unwrap().len(), 2);
     assert_eq!(devices["outputs"][1]["default"], true);
+    assert_eq!((devices["outputs"][0]["card"].clone(), devices["outputs"][0]["port"].clone()), (json!(10), json!(2)));
+    assert_eq!(devices["outputs"][0]["ports"][1]["description"], "HEADPHONES");
+    assert_eq!(devices["outputs"][0]["ports"][1]["available"], false);
+    assert_eq!((devices["cards"][0]["id"].clone(), devices["cards"][0]["profile"].clone()), (json!(10), json!(1)));
+    assert_eq!(devices["cards"][0]["profiles"][2]["name"], "output:analog-stereo");
     let streams = json_of(&said[1], 2);
     assert_eq!((streams["playing"][0]["application"].clone(), streams["playing"][0]["output"].clone()), (json!("Browser"), json!(22)));
 
@@ -265,7 +352,9 @@ async fn commands_reach_pipewire_and_what_does_not_fit_is_refused() {
     handle(&core, &command(MUTE_SET, json!({ "id": 30, "mute": true })), &a).await.unwrap();
     handle(&core, &command(DEFAULT_SET, json!({ "id": 20 })), &a).await.unwrap();
     handle(&core, &command(STREAM_MOVE, json!({ "id": 30, "to": 20 })), &a).await.unwrap();
-    assert_eq!(fake.asked(), vec!["volume 22 75", "mute 30 true", "default 20", "move 30 speakers"]);
+    handle(&core, &command(PROFILE_SET, json!({ "card": 10, "profile": 2 })), &a).await.unwrap();
+    handle(&core, &command(PORT_SET, json!({ "id": 20, "port": 3 })), &a).await.unwrap();
+    assert_eq!(fake.asked(), vec!["volume 22 75", "mute 30 true", "default 20", "move 30 speakers", "profile 10 2", "port 20 3"]);
     assert_eq!(
         core.take(),
         vec![
@@ -273,6 +362,8 @@ async fn commands_reach_pipewire_and_what_does_not_fit_is_refused() {
             "ack Done: Browser is muted",
             "ack Done: Speakers is the default output",
             "ack Done: Browser is on Speakers",
+            "ack Done: Built-in Audio runs Analog Stereo Output",
+            "ack Done: Speakers is on HEADPHONES",
         ]
     );
 
@@ -281,6 +372,10 @@ async fn commands_reach_pipewire_and_what_does_not_fit_is_refused() {
     handle(&core, &command(DEFAULT_SET, json!({ "id": 30 })), &a).await.unwrap();
     handle(&core, &command(STREAM_MOVE, json!({ "id": 30, "to": 21 })), &a).await.unwrap();
     handle(&core, &command(MUTE_SET, json!({ "id": 22 })), &a).await.unwrap();
+    handle(&core, &command(PROFILE_SET, json!({ "card": 11, "profile": 1 })), &a).await.unwrap();
+    handle(&core, &command(PROFILE_SET, json!({ "card": 10, "profile": 9 })), &a).await.unwrap();
+    handle(&core, &command(PORT_SET, json!({ "id": 21, "port": 2 })), &a).await.unwrap();
+    handle(&core, &command(PORT_SET, json!({ "id": 30, "port": 0 })), &a).await.unwrap();
     assert!(fake.asked().is_empty(), "nothing that does not fit reaches PipeWire");
     let said = core.take();
     assert!(said[0].starts_with("ack Failed: invalid: a volume is at most 150%"), "{said:?}");
@@ -288,6 +383,10 @@ async fn commands_reach_pipewire_and_what_does_not_fit_is_refused() {
     assert!(said[2].starts_with("ack Failed: not_found: there is no output or input of id 30"), "{said:?}");
     assert!(said[3].starts_with("ack Failed: not_found: there is no output of id 21"), "{said:?}");
     assert!(said[4].starts_with("ack Failed: invalid: the payload is not what audio.mute.set takes"), "{said:?}");
+    assert!(said[5].starts_with("ack Failed: not_found: there is no card of id 11"), "{said:?}");
+    assert!(said[6].starts_with("ack Failed: not_found: Built-in Audio has no profile of index 9"), "{said:?}");
+    assert!(said[7].starts_with("ack Failed: not_found: Microphone has no port of index 2"), "{said:?}");
+    assert!(said[8].starts_with("ack Failed: not_found: there is no output or input of id 30"), "{said:?}");
 }
 
 #[tokio::test]

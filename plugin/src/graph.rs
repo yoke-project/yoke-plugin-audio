@@ -1,5 +1,6 @@
-//! The audio graph as PipeWire describes it, read from the objects `pw-dump` prints: the outputs and the
-//! inputs, the applications playing and recording, which output each plays to, and the defaults.
+//! The audio graph as PipeWire describes it, read from the objects `pw-dump` prints: the cards with their
+//! profiles, the outputs and the inputs with their ports, the applications playing and recording, which
+//! output each plays to, and the defaults.
 //!
 //! Nothing here runs anything: it folds objects into a picture, so that a test can hand it objects.
 
@@ -56,15 +57,52 @@ pub struct Node {
     pub media: Option<String>,
     /// The bus of the device it belongs to: `pci`, `usb`, `bluetooth`.
     pub bus: Option<String>,
+    /// What an output or an input is to a person: `headphones`, `headset`, `speaker`, `hdmi`, `mic`,
+    /// `webcam`, … — the type of the port the device has active for it, or else the form the device states.
+    pub form: Option<String>,
     /// The volume as a person reads it on a slider, as PipeWire's own tools show it: the cube root of the
     /// channels' linear volume, in percent, 100 being the device's full scale.
     pub volume_pct: u32,
     pub mute: bool,
+    /// The card an output or an input belongs to, by id.
+    pub card: Option<u32>,
+    /// The ports the card offers it under its active profile — speakers or headphones of one jack — and
+    /// the one active, by index.
+    pub ports: Vec<Choice>,
+    pub port: Option<u32>,
 }
 
-/// The picture: every node, the links between them, and the defaults by name.
+/// One of a card's profiles, or one of an output's or an input's ports, as PipeWire enumerates it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    /// PipeWire's index of it, which a command names.
+    pub index: u32,
+    /// PipeWire's name: `output:analog-stereo+input:analog-stereo`, `analog-output-headphones`.
+    pub name: String,
+    /// What a person reads: `Analog Stereo Duplex`, `Headphones`.
+    pub description: String,
+    /// False when PipeWire says it cannot be had now — headphones not plugged in, an HDMI port with no
+    /// monitor; true when it can, or when it does not know.
+    pub available: bool,
+    pub priority: i64,
+}
+
+/// A card: a device that carries outputs and inputs, and the profile it runs them under.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    pub id: u32,
+    pub name: String,
+    pub description: String,
+    pub bus: Option<String>,
+    pub profiles: Vec<Choice>,
+    /// The active profile, by index.
+    pub profile: Option<u32>,
+}
+
+/// The picture: every card, every node, the links between them, and the defaults by name.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Graph {
+    pub cards: BTreeMap<u32, Card>,
     pub nodes: BTreeMap<u32, Node>,
     /// A stream's id, and the ids of the nodes it is linked to.
     pub links: BTreeMap<u32, Vec<u32>>,
@@ -142,6 +180,25 @@ impl Objects {
             .filter(|(_, o)| kind_of(o) == "Device")
             .map(|(id, o)| (*id, o))
             .collect();
+        for (id, d) in &devices {
+            let props = &d["info"]["props"];
+            if props["media.class"].as_str() != Some("Audio/Device") {
+                continue;
+            }
+            let params = &d["info"]["params"];
+            let name = props["device.name"].as_str().unwrap_or_default().to_string();
+            g.cards.insert(
+                *id as u32,
+                Card {
+                    id: *id as u32,
+                    description: props["device.description"].as_str().or(props["device.nick"].as_str()).map(str::to_string).unwrap_or_else(|| name.clone()),
+                    name,
+                    bus: bus_of(d),
+                    profiles: params["EnumProfile"].as_array().into_iter().flatten().filter_map(choice).collect(),
+                    profile: active_profile(d),
+                },
+            );
+        }
         for (id, o) in &self.by_id {
             match kind_of(o) {
                 "Node" => {
@@ -154,11 +211,20 @@ impl Objects {
                         Kind::Playing | Kind::Recording => text("application.name").or(text("node.description")),
                     }
                     .unwrap_or_else(|| name.clone());
-                    let bus = props["device.id"]
-                        .as_u64()
-                        .and_then(|d| devices.get(&d))
-                        .and_then(|d| d["info"]["props"]["device.bus"].as_str().or(d["info"]["props"]["device.api"].as_str()))
-                        .map(|b| if b == "bluez5" { "bluetooth".to_string() } else { b.to_string() });
+                    let device = props["device.id"].as_u64().and_then(|d| devices.get(&d));
+                    let form = match kind {
+                        Kind::Output | Kind::Input => form_of(kind, props, device.copied()),
+                        Kind::Playing | Kind::Recording => None,
+                    };
+                    let bus = device.and_then(|d| bus_of(d));
+                    let (ports, port) = match (kind, device) {
+                        (Kind::Output | Kind::Input, Some(d)) => ports_of(kind, props, d),
+                        _ => (vec![], None),
+                    };
+                    let card = match kind {
+                        Kind::Output | Kind::Input => props["device.id"].as_u64().map(|d| d as u32).filter(|d| g.cards.contains_key(d)),
+                        Kind::Playing | Kind::Recording => None,
+                    };
                     let p = o["info"]["params"]["Props"].as_array().and_then(|a| a.first());
                     let channels: Vec<f64> = p
                         .and_then(|p| p["channelVolumes"].as_array())
@@ -175,8 +241,12 @@ impl Objects {
                             binary: text("application.process.binary"),
                             media: text("media.name"),
                             bus,
+                            form,
                             volume_pct: volume_pct(&channels),
                             mute,
+                            card,
+                            ports,
+                            port,
                         },
                     );
                 }
@@ -208,6 +278,97 @@ impl Objects {
         }
         g
     }
+}
+
+/// An output's or an input's form: the `port.type` of the route its device has active for it — the one
+/// whose `device` is the node's `card.profile.device`, in the node's direction — which is how a jack's
+/// headphones differ from the speakers of the same card; else the `device.form-factor` the node or its
+/// device states, which is how a Bluetooth headset says what it is.
+fn form_of(kind: Kind, props: &Value, device: Option<&Value>) -> Option<String> {
+    let direction = if kind == Kind::Output { "Output" } else { "Input" };
+    let port = props["card.profile.device"].as_u64().and_then(|index| {
+        device?["info"]["params"]["Route"].as_array()?.iter().find_map(|r| {
+            if r["device"].as_u64() != Some(index) || r["direction"].as_str() != Some(direction) {
+                return None;
+            }
+            // A route's info is a count followed by keys and values, flat.
+            let info = r["info"].as_array()?;
+            info.iter().skip(1).collect::<Vec<_>>().chunks(2).find_map(|kv| match kv {
+                [k, v] if k.as_str() == Some("port.type") => v.as_str().map(str::to_string),
+                _ => None,
+            })
+        })
+    });
+    let stated = || {
+        props["device.form-factor"]
+            .as_str()
+            .or_else(|| device?["info"]["props"]["device.form-factor"].as_str())
+            .map(str::to_string)
+    };
+    let form = port.filter(|p| p != "analog" && p != "unknown").or_else(stated)?;
+    Some(
+        match form.as_str() {
+            "headphone" => "headphones",
+            "hands-free" => "headset",
+            "microphone" => "mic",
+            f => f,
+        }
+        .to_string(),
+    )
+}
+
+fn bus_of(device: &Value) -> Option<String> {
+    let props = &device["info"]["props"];
+    props["device.bus"]
+        .as_str()
+        .or(props["device.api"].as_str())
+        .map(|b| if b == "bluez5" { "bluetooth".to_string() } else { b.to_string() })
+}
+
+/// A profile or a route as `EnumProfile` and `EnumRoute` print it.
+fn choice(v: &Value) -> Option<Choice> {
+    let index = v["index"].as_u64()? as u32;
+    let name = v["name"].as_str().unwrap_or_default().to_string();
+    Some(Choice {
+        index,
+        description: v["description"].as_str().map(str::to_string).unwrap_or_else(|| name.clone()),
+        name,
+        available: v["available"].as_str() != Some("no"),
+        priority: v["priority"].as_i64().unwrap_or(0),
+    })
+}
+
+fn active_profile(device: &Value) -> Option<u32> {
+    device["info"]["params"]["Profile"].as_array()?.first()?["index"].as_u64().map(|i| i as u32)
+}
+
+/// An output's or an input's ports: the routes of its card in its direction that reach its
+/// `card.profile.device` under the active profile; and the active one, the route the card has on that
+/// device.
+fn ports_of(kind: Kind, props: &Value, device: &Value) -> (Vec<Choice>, Option<u32>) {
+    let Some(index) = props["card.profile.device"].as_u64() else { return (vec![], None) };
+    let direction = if kind == Kind::Output { "Output" } else { "Input" };
+    let params = &device["info"]["params"];
+    let profile = active_profile(device).map(u64::from);
+    let holds = |list: &Value, x: u64| list.as_array().is_some_and(|a| a.iter().any(|v| v.as_u64() == Some(x)));
+    let ports = params["EnumRoute"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["direction"].as_str() == Some(direction) && holds(&r["devices"], index))
+        .filter(|r| match profile {
+            Some(p) if r["profiles"].is_array() => holds(&r["profiles"], p),
+            _ => true,
+        })
+        .filter_map(choice)
+        .collect();
+    let port = params["Route"].as_array().and_then(|a| {
+        a.iter()
+            .find(|r| r["device"].as_u64() == Some(index) && r["direction"].as_str() == Some(direction))
+            .and_then(|r| r["index"].as_u64())
+            .map(|i| i as u32)
+    });
+    (ports, port)
 }
 
 fn kind_of(o: &Value) -> &str {

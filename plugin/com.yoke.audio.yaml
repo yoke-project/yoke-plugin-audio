@@ -14,6 +14,8 @@ commands:
   - id: audio.mute.set
   - id: audio.default.set
   - id: audio.stream.move
+  - id: audio.profile.set
+  - id: audio.port.set
 queries:
   - id: audio.status
   - id: audio.devices
@@ -43,6 +45,12 @@ capabilities:
   - name: command.audio.stream.move.accept
     governs:
       command: audio.stream.move
+  - name: command.audio.profile.set.accept
+    governs:
+      command: audio.profile.set
+  - name: command.audio.port.set.accept
+    governs:
+      command: audio.port.set
   - name: stream.audio.status.publish
     governs:
       stream: audio.status
