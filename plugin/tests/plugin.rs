@@ -464,3 +464,43 @@ async fn levels_are_measured_only_while_they_flow_and_a_recording_has_its_input_
     a.sample(&core).await.unwrap();
     assert!(core.take().is_empty());
 }
+
+#[tokio::test]
+async fn the_output_level_measures_the_default_output_alone_and_never_an_input() {
+    let (fake, core) = (Fake::new(), Core::default());
+    let a = Audio::new(Ok(fake.clone()));
+    a.refresh(&core).await.unwrap();
+    core.take();
+
+    // Flowing: the default output, the headset, on its monitor; no input, no application.
+    a.activated(&core, OUTPUT_LEVEL).await.unwrap();
+    let measured: Vec<(u32, bool)> = fake.meters.lock().unwrap().iter().map(|m| (m.id, m.monitor)).collect();
+    assert_eq!(measured, vec![(22, true)]);
+
+    *fake.peaks.lock().unwrap() = BTreeMap::from([(22, 0.4)]);
+    a.sample(&core).await.unwrap();
+    let said = core.take();
+    assert_eq!(said.len(), 1, "the output's level alone is emitted: {said:?}");
+    assert!(said[0].starts_with(&format!("emit {OUTPUT_LEVEL} ")));
+    let sample = json_of(&said[0], 2);
+    assert_eq!((sample["output"].clone(), sample["peak"].clone()), (json!(22), json!(0.4)));
+
+    // The default moves to the speakers: they are measured instead.
+    fake.print(json!([defaults("speakers", "mic")]));
+    a.refresh(&core).await.unwrap();
+    let measured: Vec<u32> = fake.meters.lock().unwrap().iter().map(|m| m.id).collect();
+    assert_eq!(measured, vec![20]);
+    core.take();
+
+    // The mixer's levels flow too: every node; they stop, and the output alone is measured again.
+    a.activated(&core, LEVELS).await.unwrap();
+    assert_eq!(fake.meters.lock().unwrap().len(), 4);
+    a.stopped(LEVELS);
+    let measured: Vec<u32> = fake.meters.lock().unwrap().iter().map(|m| m.id).collect();
+    assert_eq!(measured, vec![20], "the microphone is let go");
+
+    a.stopped(OUTPUT_LEVEL);
+    assert!(fake.meters.lock().unwrap().is_empty());
+    a.sample(&core).await.unwrap();
+    assert!(core.take().is_empty());
+}

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use audio::backend::{AudioBackend, PipeWire};
-use audio::plugin::{declaration, handle, Audio, LEVELS, LEVELS_EVERY};
+use audio::plugin::{declaration, handle, Audio, LEVELS, LEVELS_EVERY, OUTPUT_LEVEL};
 use tokio::sync::broadcast::error::RecvError;
 use yoke_sdk::plugin::{start, Event};
 
@@ -51,6 +51,7 @@ async fn main() {
             event = unit.next() => match event {
                 None | Some(Event::Ended(_)) => {
                     audio.stopped(LEVELS);
+                    audio.stopped(OUTPUT_LEVEL);
                     return;
                 }
                 Some(Event::Activated(a)) => {
@@ -89,6 +90,7 @@ async fn main() {
             },
             _ = term.recv() => {
                 audio.stopped(LEVELS);
+                audio.stopped(OUTPUT_LEVEL);
                 let _ = unit.close().await;
                 while let Some(event) = unit.next().await {
                     if matches!(event, Event::Ended(_)) {

@@ -10,6 +10,8 @@
 //!   whole at every change.
 //! - **`audio.levels`** is the peak of every output, input and application since the last sample, about
 //!   twenty times a second, for a meter: measured only while the stream flows, and asked, the last said.
+//! - **`audio.output.level`** is the peak of the default output alone, on its monitor, as often: for a
+//!   meter that stays on — a bar's —, it never records from an input.
 //! - **The volume is the one a person reads on a slider**, as PipeWire's own tools show it, in percent: 100
 //!   is a device's full scale, and up to 150 may be set.
 //! - **A command is acknowledged when PipeWire has taken it**; what it changed arrives on the streams.
@@ -37,6 +39,7 @@ pub const STATUS: &str = "audio.status";
 pub const DEVICES: &str = "audio.devices";
 pub const STREAMS_OF: &str = "audio.streams";
 pub const LEVELS: &str = "audio.levels";
+pub const OUTPUT_LEVEL: &str = "audio.output.level";
 pub const QUERIES: [&str; 4] = [STATUS, DEVICES, STREAMS_OF, LEVELS];
 
 pub const VOLUME_SET: &str = "audio.volume.set";
@@ -47,7 +50,7 @@ pub const PROFILE_SET: &str = "audio.profile.set";
 pub const PORT_SET: &str = "audio.port.set";
 pub const COMMANDS: [&str; 6] = [VOLUME_SET, MUTE_SET, DEFAULT_SET, STREAM_MOVE, PROFILE_SET, PORT_SET];
 
-pub const STREAMS: [&str; 4] = [STATUS, DEVICES, STREAMS_OF, LEVELS];
+pub const STREAMS: [&str; 5] = [STATUS, DEVICES, STREAMS_OF, LEVELS, OUTPUT_LEVEL];
 
 pub const DEVICE_ADDED: &str = "audio.device.added";
 pub const DEVICE_REMOVED: &str = "audio.device.removed";
@@ -78,6 +81,7 @@ pub fn declaration() -> Declaration {
             Stream { id: STREAMS_OF.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
             // A meter's sample is stale by the next.
             Stream { id: LEVELS.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
+            Stream { id: OUTPUT_LEVEL.into(), tolerates_loss: true, tolerates_reorder: false, max_frame: 0 },
         ],
         occurrences: OCCURRENCES.iter().map(|o| o.to_string()).collect(),
         capabilities: QUERIES
@@ -237,6 +241,14 @@ fn meters(g: &Graph) -> Vec<Meter> {
         .collect()
 }
 
+/// The default output alone, on its monitor: what `audio.output.level` measures.
+fn output_meter(g: &Graph) -> Vec<Meter> {
+    g.default_output()
+        .map(|n| Meter { id: n.id, target: n.serial.map(|s| s.to_string()).unwrap_or_else(|| n.name.clone()), monitor: true })
+        .into_iter()
+        .collect()
+}
+
 fn devices_body(g: &Graph) -> Value {
     let out = g.default_output().map(|n| n.id);
     let inp = g.default_input().map(|n| n.id);
@@ -316,6 +328,7 @@ pub struct Audio {
     devices_flow: AtomicBool,
     streams_flow: AtomicBool,
     levels_flow: AtomicBool,
+    output_level_flows: AtomicBool,
 }
 
 impl Audio {
@@ -331,6 +344,7 @@ impl Audio {
             devices_flow: AtomicBool::new(false),
             streams_flow: AtomicBool::new(false),
             levels_flow: AtomicBool::new(false),
+            output_level_flows: AtomicBool::new(false),
         })
     }
 
@@ -347,7 +361,20 @@ impl Audio {
             DEVICES => Some(&self.devices_flow),
             STREAMS_OF => Some(&self.streams_flow),
             LEVELS => Some(&self.levels_flow),
+            OUTPUT_LEVEL => Some(&self.output_level_flows),
             _ => None,
+        }
+    }
+
+    /// The nodes measured: every one while the levels flow, the default output alone while only its level
+    /// does, none otherwise.
+    fn measured(&self, g: &Graph) -> Vec<Meter> {
+        if self.levels_flow.load(Ordering::Relaxed) {
+            meters(g)
+        } else if self.output_level_flows.load(Ordering::Relaxed) {
+            output_meter(g)
+        } else {
+            Vec::new()
         }
     }
 
@@ -381,8 +408,8 @@ impl Audio {
         if self.streams_flow.load(Ordering::Relaxed) {
             first = first.and(self.emit_whole(u, STREAMS_OF, streams_body(&g), false).await);
         }
-        if self.levels_flow.load(Ordering::Relaxed) {
-            b.meter(&meters(&g));
+        if self.levels_flow.load(Ordering::Relaxed) || self.output_level_flows.load(Ordering::Relaxed) {
+            b.meter(&self.measured(&g));
         }
         first.and(self.occurrences(u, &g).await)
     }
@@ -428,8 +455,8 @@ impl Audio {
         flag.store(true, Ordering::Relaxed);
         let Ok(b) = &self.backend else { return Ok(()) };
         match stream {
-            LEVELS => {
-                b.meter(&meters(&b.graph()));
+            LEVELS | OUTPUT_LEVEL => {
+                b.meter(&self.measured(&b.graph()));
                 Ok(())
             }
             STATUS => {
@@ -445,10 +472,12 @@ impl Audio {
         if let Some(flag) = self.flag(stream) {
             flag.store(false, Ordering::Relaxed);
         }
-        if stream == LEVELS {
+        if stream == LEVELS || stream == OUTPUT_LEVEL {
             if let Ok(b) = &self.backend {
-                b.meter(&[]);
+                b.meter(&self.measured(&b.graph()));
             }
+        }
+        if stream == LEVELS {
             *self.levels.lock().unwrap() = json!({});
         }
     }
@@ -456,14 +485,25 @@ impl Audio {
     /// While the levels flow, samples them: the peak of every node measured since the last sample, an
     /// application recording given the level of the input it records from.
     pub async fn sample(&self, u: &impl Acts) -> Result<(), yoke_sdk::base::Error> {
-        if !self.levels_flow.load(Ordering::Relaxed) {
+        let (all, output) = (self.levels_flow.load(Ordering::Relaxed), self.output_level_flows.load(Ordering::Relaxed));
+        if !all && !output {
             return Ok(());
         }
         let Ok(b) = &self.backend else { return Ok(()) };
         let peaks = b.peaks();
         let g = b.graph();
-        let mut levels = serde_json::Map::new();
         let round = |p: f32| (f64::from(p.clamp(0.0, 1.0)) * 1000.0).round() / 1000.0;
+        let mut first = Ok(());
+        if output {
+            let out = g.default_output().map(|n| n.id);
+            let peak = out.and_then(|id| peaks.get(&id)).map(|p| round(*p));
+            let sample = json!({ "schema": SCHEMA, "at": now_ms(), "output": out, "peak": peak });
+            first = u.emit(OUTPUT_LEVEL, sample.to_string().into_bytes()).await;
+        }
+        if !all {
+            return first;
+        }
+        let mut levels = serde_json::Map::new();
         for (id, peak) in &peaks {
             levels.insert(id.to_string(), json!(round(*peak)));
         }
@@ -474,7 +514,7 @@ impl Audio {
         }
         let levels = Value::Object(levels);
         *self.levels.lock().unwrap() = levels.clone();
-        u.emit(LEVELS, json!({ "schema": SCHEMA, "at": now_ms(), "levels": levels }).to_string().into_bytes()).await
+        first.and(u.emit(LEVELS, json!({ "schema": SCHEMA, "at": now_ms(), "levels": levels }).to_string().into_bytes()).await)
     }
 
     pub async fn answer(&self, query: &str, payload: &[u8]) -> Result<Vec<u8>, Error> {

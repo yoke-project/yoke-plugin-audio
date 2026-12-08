@@ -11,6 +11,8 @@ streams:
     tolerates_loss: true
   - id: audio.levels
     tolerates_loss: true
+  - id: audio.output.level
+    tolerates_loss: true
 commands:
   - id: audio.volume.set
   - id: audio.mute.set
@@ -69,6 +71,9 @@ capabilities:
   - name: stream.audio.levels.publish
     governs:
       stream: audio.levels
+  - name: stream.audio.output.level.publish
+    governs:
+      stream: audio.output.level
   - name: event.audio.device.added.report
     governs:
       occurrence: audio.device.added
